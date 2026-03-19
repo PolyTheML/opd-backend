@@ -22,6 +22,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 import asyncpg
 
+from app.products import get_products_for_country, get_available_countries, COUNTRY_PRODUCTS
+
 # ─── Logging ─────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -891,6 +893,49 @@ async def model_info():
         "loaded": model is not None,
         "features": ["age", "gender", "region", "service_type", "chronic_conditions", "facility_type"],
         "output_range": [0.50, 2.50],
+    }
+
+
+# ─── Country & Product Catalog ───────────────────────────────────────────────
+@app.get("/api/v1/countries")
+async def list_countries():
+    """List all supported countries with basic info."""
+    return {"countries": get_available_countries()}
+
+
+@app.get("/api/v1/products/{country}")
+async def get_country_product_catalog(country: str):
+    """Get full product catalog for a country (Cambodia or Vietnam)."""
+    products = get_products_for_country(country)
+    if not products:
+        raise HTTPException(404, f"No products for country: {country}. Supported: cambodia, vietnam")
+    return products
+
+
+@app.get("/api/v1/products/{country}/regions")
+async def get_country_regions(country: str):
+    """Get regions and their pricing factors for a country."""
+    products = get_products_for_country(country)
+    if not products:
+        raise HTTPException(404, f"Country not found: {country}")
+    return {"country": products["country_name"], "regions": products["regions"]}
+
+
+@app.get("/api/v1/products/{country}/{category}")
+async def get_country_category_products(country: str, category: str):
+    """Get products for a specific category (opd, ipd, optional) in a country."""
+    data = get_products_for_country(country)
+    if not data:
+        raise HTTPException(404, f"Country not found: {country}")
+    category = category.upper()
+    filtered = {k: v for k, v in data["products"].items() if v.get("category", "").upper() == category}
+    if not filtered:
+        raise HTTPException(404, f"No {category} products for {country}")
+    return {
+        "country": data["country_name"],
+        "category": category,
+        "currency": data["currency"],
+        "products": filtered,
     }
 
 
