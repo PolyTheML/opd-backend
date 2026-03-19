@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+# DO NOT ignore models/ — .pkl must be committed as fallback
