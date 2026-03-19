@@ -1,6 +1,6 @@
 """
-OPD Pricing Platform — FastAPI Backend
-Outpatient Department dynamic pricing: per-visit, annual plan, and package pricing.
+HealthPrice Platform — FastAPI Backend
+OPD (Outpatient) + IPD (Inpatient) dynamic pricing.
 Embeds sklearn model for risk/cost prediction.
 Includes Airflow DAG trigger endpoint for retraining.
 """
@@ -107,9 +107,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="OPD Pricing Platform API",
-    description="Outpatient Department Dynamic Pricing — per-visit, annual plan, and package pricing",
-    version="1.0.0",
+    title="HealthPrice Platform API",
+    description="OPD + IPD Dynamic Pricing — outpatient visits, inpatient admissions, annual plans, and packages",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -531,18 +531,355 @@ async def price_package(req: PackageRequest):
     }
 
 
-# ─── Reference Data ─────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# IPD (INPATIENT) — SCHEMAS
+# ══════════════════════════════════════════════════════════════════════════════
+
+VALID_WARD_TYPES = ["General Ward", "Semi-Private", "Private Room", "ICU", "NICU"]
+VALID_SURGERIES = [
+    "Appendectomy", "Hernia Repair", "Cholecystectomy", "C-Section",
+    "Knee Replacement", "Hip Replacement", "Cardiac Bypass", "Angioplasty",
+    "Spinal Fusion", "Hysterectomy", "Tonsillectomy", "Cataract Surgery",
+]
+
+class IPDAdmissionRequest(BaseModel):
+    """Per-admission pricing request."""
+    age: int = Field(..., ge=0, le=100)
+    gender: str = Field(...)
+    region: str = Field(...)
+    ward_type: str = Field("Private Room")
+    surgery_type: Optional[str] = Field(None, description="Surgery name, or empty for medical admission")
+    los_days: int = Field(3, ge=1, le=60, description="Length of stay in days")
+    comorbidities: int = Field(0, ge=0, le=10)
+    has_insurance: bool = Field(False)
+
+    @field_validator("gender")
+    @classmethod
+    def val_gender(cls, v):
+        v = v.strip().title()
+        if v not in ("Male", "Female", "Other"):
+            raise ValueError("Must be Male, Female, or Other")
+        return v
+
+    @field_validator("region")
+    @classmethod
+    def val_region(cls, v):
+        v = v.strip().title()
+        if v not in VALID_REGIONS:
+            raise ValueError(f"Must be one of: {VALID_REGIONS}")
+        return v
+
+    @field_validator("ward_type")
+    @classmethod
+    def val_ward(cls, v):
+        v = v.strip()
+        if v not in VALID_WARD_TYPES:
+            raise ValueError(f"Must be one of: {VALID_WARD_TYPES}")
+        return v
+
+
+class IPDAnnualPlanRequest(BaseModel):
+    """Annual IPD insurance plan pricing."""
+    age: int = Field(..., ge=0, le=100)
+    gender: str = Field(...)
+    region: str = Field(...)
+    plan_tier: str = Field(..., description="Standard / Enhanced / Elite")
+    comorbidities: int = Field(0, ge=0, le=10)
+    family_size: int = Field(1, ge=1, le=10)
+
+    @field_validator("plan_tier")
+    @classmethod
+    def val_tier(cls, v):
+        v = v.strip().title()
+        if v not in ("Standard", "Enhanced", "Elite"):
+            raise ValueError("Must be Standard, Enhanced, or Elite")
+        return v
+
+    @field_validator("gender")
+    @classmethod
+    def val_gender(cls, v):
+        return v.strip().title()
+
+    @field_validator("region")
+    @classmethod
+    def val_region(cls, v):
+        v = v.strip().title()
+        if v not in VALID_REGIONS:
+            raise ValueError(f"Must be one of: {VALID_REGIONS}")
+        return v
+
+
+class IPDPackageRequest(BaseModel):
+    """Bundled IPD surgical package pricing."""
+    package_type: str = Field(..., description="maternity_delivery | cardiac_care | orthopedic | general_surgery")
+    age: int = Field(..., ge=0, le=100)
+    gender: str = Field(...)
+    region: str = Field(...)
+
+    @field_validator("gender")
+    @classmethod
+    def val_gender(cls, v):
+        return v.strip().title()
+
+    @field_validator("region")
+    @classmethod
+    def val_region(cls, v):
+        return v.strip().title()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# IPD — RATE TABLES
+# ══════════════════════════════════════════════════════════════════════════════
+
+WARD_DAILY_RATE = 150  # base daily rate before ward multiplier
+
+WARD_FACTORS = {
+    "General Ward": 1.00, "Semi-Private": 1.60, "Private Room": 2.20,
+    "ICU": 4.50, "NICU": 5.00,
+}
+
+SURGERY_COSTS = {
+    "Appendectomy": 1200, "Hernia Repair": 1500, "Cholecystectomy": 1800,
+    "C-Section": 2200, "Knee Replacement": 8500, "Hip Replacement": 9000,
+    "Cardiac Bypass": 15000, "Angioplasty": 6000, "Spinal Fusion": 12000,
+    "Hysterectomy": 3500, "Tonsillectomy": 800, "Cataract Surgery": 1200,
+}
+
+IPD_ANNUAL_PLANS = {
+    "Standard": {"base": 800, "room": "General Ward", "surgery_limit": 5000, "icu_days": 3, "annual_limit": 15000},
+    "Enhanced": {"base": 1600, "room": "Semi-Private", "surgery_limit": 15000, "icu_days": 7, "annual_limit": 40000},
+    "Elite":    {"base": 3200, "room": "Private Room", "surgery_limit": 50000, "icu_days": 14, "annual_limit": 100000},
+}
+
+IPD_PACKAGES = {
+    "maternity_delivery": {
+        "name": "Maternity & Delivery",
+        "base": 2800,
+        "includes": ["Normal/C-Section delivery", "3-night stay", "Newborn care", "Anesthesia", "Lab work"],
+    },
+    "cardiac_care": {
+        "name": "Cardiac Care",
+        "base": 5500,
+        "includes": ["Angioplasty or bypass", "5-night ICU", "Post-op monitoring", "Cardiac rehab (4 sessions)", "All diagnostics"],
+    },
+    "orthopedic": {
+        "name": "Joint Replacement",
+        "base": 7000,
+        "includes": ["Knee or hip replacement", "Implant cost", "5-night stay", "Physiotherapy (10 sessions)", "Follow-up visits x3"],
+    },
+    "general_surgery": {
+        "name": "General Surgery",
+        "base": 2000,
+        "includes": ["Appendectomy/hernia/cholecystectomy", "2-night stay", "Anesthesia", "Post-op care", "Follow-up visit"],
+    },
+}
+
+
+def _ipd_comorbidity_factor(n: int) -> float:
+    """Comorbidities have a larger impact on inpatient costs than outpatient."""
+    return 1.0 + n * 0.10
+
+
+def _ipd_los_factor(days: int) -> float:
+    """Longer stays get a slight per-day discount (economies of scale)."""
+    if days <= 2:
+        return 1.0
+    if days <= 7:
+        return 0.95
+    if days <= 14:
+        return 0.90
+    return 0.85
+
+
+def _predict_ipd_multiplier(age, gender, region, ward, comorbidities, los_days):
+    """
+    Use the OPD ML model as a base multiplier (same risk factors apply),
+    then layer IPD-specific adjustments on top.
+    In production, you'd train a separate IPD model.
+    """
+    # Base multiplier from ML model or fallback
+    base_mult = _predict_cost_multiplier(
+        age, gender, region, "minor_procedure", comorbidities, "Private Hospital"
+    )
+    # Layer IPD-specific factors
+    ipd_adjustment = _ipd_comorbidity_factor(comorbidities) / (1.0 + comorbidities * 0.08)  # replace OPD chronic factor with IPD
+    los_adj = _ipd_los_factor(los_days)
+    return round(base_mult * ipd_adjustment * los_adj, 3)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# IPD — ENDPOINTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ─── Per-Admission Pricing ───────────────────────────────────────────────────
+@app.post("/api/v1/price/ipd/admission")
+async def price_ipd_admission(req: IPDAdmissionRequest):
+    start = time.monotonic()
+
+    # Ward cost
+    ward_factor = WARD_FACTORS.get(req.ward_type, 1.0)
+    daily_rate = round(WARD_DAILY_RATE * ward_factor, 2)
+    room_cost = daily_rate * req.los_days
+
+    # Surgery cost
+    surgery_cost = 0
+    surgery_name = "Medical admission (no surgery)"
+    if req.surgery_type and req.surgery_type in SURGERY_COSTS:
+        surgery_cost = SURGERY_COSTS[req.surgery_type]
+        surgery_name = req.surgery_type
+
+    base_cost = room_cost + surgery_cost
+
+    # Risk multiplier
+    multiplier = _predict_ipd_multiplier(
+        req.age, req.gender, req.region, req.ward_type,
+        req.comorbidities, req.los_days
+    )
+
+    subtotal = round(base_cost * multiplier, 2)
+    insurance_discount = round(subtotal * 0.25, 2) if req.has_insurance else 0
+    final = round(subtotal - insurance_discount, 2)
+
+    breakdown = {
+        "daily_rate": daily_rate,
+        "los_days": req.los_days,
+        "room_cost": round(room_cost, 2),
+        "surgery_cost": surgery_cost,
+        "ward_factor": ward_factor,
+        "age_factor": _age_factor(req.age),
+        "region_factor": REGION_FACTORS.get(req.region, 1.0),
+        "comorbidity_factor": _ipd_comorbidity_factor(req.comorbidities),
+        "los_factor": _ipd_los_factor(req.los_days),
+    }
+
+    quote_id = _quote_id("IPD")
+    await _log_quote(quote_id, "ipd_admission", req.model_dump(), final, breakdown)
+    elapsed = round((time.monotonic() - start) * 1000, 1)
+    log.info(f"IPD Admission {quote_id} | {req.ward_type} {req.los_days}d {surgery_name} | ${final:,.2f} | {elapsed}ms")
+
+    return {
+        "quote_id": quote_id,
+        "admission_type": "surgical" if surgery_cost > 0 else "medical",
+        "surgery_name": surgery_name,
+        "ward_type": req.ward_type,
+        "base_cost": round(base_cost, 2),
+        "cost_multiplier": multiplier,
+        "subtotal": subtotal,
+        "insurance_discount": insurance_discount,
+        "final_cost": final,
+        "model_version": model_version,
+        "breakdown": breakdown,
+        "calculated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ─── Annual IPD Plan Pricing ────────────────────────────────────────────────
+@app.post("/api/v1/price/ipd/annual-plan")
+async def price_ipd_annual_plan(req: IPDAnnualPlanRequest):
+    start = time.monotonic()
+
+    plan = IPD_ANNUAL_PLANS.get(req.plan_tier, IPD_ANNUAL_PLANS["Standard"])
+    base = plan["base"]
+
+    multiplier = _predict_ipd_multiplier(
+        req.age, req.gender, req.region, plan["room"],
+        req.comorbidities, 5  # assume avg 5-day stay for plan pricing
+    )
+
+    family_factor = 1.0 + (req.family_size - 1) * 0.70  # IPD family factor higher than OPD
+    annual = round(base * multiplier * family_factor, 2)
+    monthly = round(annual / 12, 2)
+
+    breakdown = {
+        "plan_base": base,
+        "cost_multiplier": multiplier,
+        "family_factor": round(family_factor, 2),
+        "family_size": req.family_size,
+        "age_factor": _age_factor(req.age),
+        "region_factor": REGION_FACTORS.get(req.region, 1.0),
+        "comorbidity_factor": _ipd_comorbidity_factor(req.comorbidities),
+    }
+
+    quote_id = _quote_id("IPA")
+    await _log_quote(quote_id, "ipd_annual_plan", req.model_dump(), annual, breakdown)
+    elapsed = round((time.monotonic() - start) * 1000, 1)
+    log.info(f"IPD Annual {quote_id} | {req.plan_tier} x{req.family_size} | ${annual:,.2f}/yr | {elapsed}ms")
+
+    return {
+        "quote_id": quote_id,
+        "plan_tier": req.plan_tier,
+        "annual_premium": annual,
+        "monthly_premium": monthly,
+        "cost_multiplier": multiplier,
+        "model_version": model_version,
+        "plan_benefits": plan,
+        "breakdown": breakdown,
+        "calculated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ─── IPD Package Pricing ────────────────────────────────────────────────────
+@app.post("/api/v1/price/ipd/package")
+async def price_ipd_package(req: IPDPackageRequest):
+    start = time.monotonic()
+
+    pkg = IPD_PACKAGES.get(req.package_type, IPD_PACKAGES["general_surgery"])
+    base = pkg["base"]
+
+    multiplier = _predict_ipd_multiplier(
+        req.age, req.gender, req.region, "Private Room", 0, 3
+    )
+
+    total = round(base * multiplier, 2)
+
+    breakdown = {
+        "package_base": base,
+        "cost_multiplier": multiplier,
+        "age_factor": _age_factor(req.age),
+        "region_factor": REGION_FACTORS.get(req.region, 1.0),
+    }
+
+    quote_id = _quote_id("IPK")
+    await _log_quote(quote_id, "ipd_package", req.model_dump(), total, breakdown)
+    elapsed = round((time.monotonic() - start) * 1000, 1)
+    log.info(f"IPD Package {quote_id} | {pkg['name']} | ${total:,.2f} | {elapsed}ms")
+
+    return {
+        "quote_id": quote_id,
+        "package_name": pkg["name"],
+        "package_includes": pkg["includes"],
+        "base_cost": base,
+        "cost_multiplier": multiplier,
+        "total_cost": total,
+        "model_version": model_version,
+        "breakdown": breakdown,
+        "calculated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ─── Reference Data (OPD + IPD) ─────────────────────────────────────────────
 @app.get("/api/v1/reference")
 async def reference_data():
     return {
-        "service_types": VALID_SERVICE_TYPES,
-        "specialties": VALID_SPECIALTIES,
-        "lab_tests": {k: v for k, v in LAB_TEST_COSTS.items()},
-        "procedures": {k: v for k, v in PROCEDURE_COSTS.items()},
-        "regions": VALID_REGIONS,
-        "facility_types": VALID_FACILITY,
-        "plan_tiers": ANNUAL_PLAN_BASE,
-        "packages": {k: {"name": v["name"], "base": v["base"], "includes": v["includes"]} for k, v in PACKAGE_BASE.items()},
+        "opd": {
+            "service_types": VALID_SERVICE_TYPES,
+            "specialties": VALID_SPECIALTIES,
+            "lab_tests": {k: v for k, v in LAB_TEST_COSTS.items()},
+            "procedures": {k: v for k, v in PROCEDURE_COSTS.items()},
+            "plan_tiers": ANNUAL_PLAN_BASE,
+            "packages": {k: {"name": v["name"], "base": v["base"], "includes": v["includes"]} for k, v in PACKAGE_BASE.items()},
+        },
+        "ipd": {
+            "ward_types": WARD_FACTORS,
+            "surgeries": SURGERY_COSTS,
+            "plan_tiers": IPD_ANNUAL_PLANS,
+            "packages": {k: {"name": v["name"], "base": v["base"], "includes": v["includes"]} for k, v in IPD_PACKAGES.items()},
+        },
+        "shared": {
+            "regions": VALID_REGIONS,
+            "facility_types": VALID_FACILITY,
+            "region_factors": REGION_FACTORS,
+        },
     }
 
 
